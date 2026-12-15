@@ -6,7 +6,17 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-Nothing yet.
+### Fixed
+
+- The notch no longer sits in the middle of the screen after login until the
+  pointer crosses it. Startup placement retries were counted in frames, and an
+  idle notch paints none; they now run on a timer until KWin confirms the move.
+- The notch is restored to the side and monitor it was saved on. Startup
+  placement used whichever side was nearer to where KWin opened the window, so
+  a left-docked notch came back on the right and the saved spot was overwritten.
+- The notch opens on its saved spot instead of jumping there from the middle of
+  the screen. KWin is told where it goes before the window exists, and nothing
+  is painted until it is in place (or a second has passed).
 
 ## [0.2.0] - 2026-09-15
 

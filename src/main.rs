@@ -110,6 +110,14 @@ const VIEWPORT_H_MARGIN: f32 = 48.0;
 const TWEEN_SECS: f32 = 0.45;
 const SPIN_SECS: f32 = 0.55;
 
+/// How often to ask KWin again for the startup placement, and how many times,
+/// before accepting that nothing is going to answer (no KWin, no scripting).
+const PLACE_RETRY: std::time::Duration = std::time::Duration::from_millis(250);
+const PLACE_RETRIES: u32 = 80;
+/// Longest the notch stays unpainted while waiting to be placed. Past this a
+/// notch in the wrong spot is better than none at all.
+const REVEAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
 // Side-dock rail (left/right): a black notch hugging the screen edge —
 // one gauge cell per provider, an orb button below, and a tail-card usage
 // popup beside the hovered cell. The window is exactly the spine wide; the
@@ -522,11 +530,21 @@ struct App {
     /// A tray start was attempted (or the setting is off), so it is not
     /// retried every frame — a missing tray host is not an error.
     tray_tried: bool,
-    restore_sent: u32,
+    /// The compositor has reported placing our window at least once.
+    placement_confirmed: bool,
+    /// Paint nothing until KWin has placed the window, so it is never seen
+    /// anywhere else. Cleared for good by that, or by `REVEAL_TIMEOUT`.
+    hidden_until_placed: bool,
+    /// Startup placement retries so far, and when the last request went out.
+    place_retries: u32,
+    place_asked_at: Instant,
     /// A drag was handed to the compositor; replay the release it swallowed.
     replay_drag_release: bool,
     /// Where the pointer was when that drag started.
     drag_release_at: Option<egui::Pos2>,
+    /// The notch was dragged this session, so the spot it was restored to no
+    /// longer says where it belongs.
+    dragged: bool,
     /// Set while the compositor is moving the window for us: the report count
     /// when the drag began, and when it began. See `dragging`.
     drag_from: Option<(u64, Instant)>,
@@ -584,6 +602,7 @@ impl App {
         logos: HashMap<String, egui::TextureHandle>,
         dock: dock::SharedDock,
         usage: service::SharedUsage,
+        hidden_until_placed: bool,
     ) -> Self {
         let (tx_snap, rx_snap) = mpsc::channel::<Vec<Snapshot>>();
         let (tx_tick, rx_tick) = mpsc::channel::<Ctl>();
@@ -638,9 +657,19 @@ impl App {
             idle_hidden: false,
             tray: None,
             tray_tried: false,
-            restore_sent: 0,
+            placement_confirmed: false,
+            hidden_until_placed,
+            // With no KWin answering there is little point asking for long,
+            // and every attempt logs a line.
+            place_retries: if hidden_until_placed {
+                0
+            } else {
+                PLACE_RETRIES - 4
+            },
+            place_asked_at: Instant::now(),
             replay_drag_release: false,
             drag_release_at: None,
+            dragged: false,
             drag_from: None,
             last_edge: Edge::Left,
             cfg_next,
@@ -1853,6 +1882,7 @@ impl App {
         self.drag_release_at = ctx.input(|i| i.pointer.hover_pos());
         self.replay_drag_release = true;
         self.drag_from = Some((self.dock.lock().unwrap().reports, Instant::now()));
+        self.dragged = true;
         ctx.send_viewport_cmd(ViewportCommand::StartDrag);
     }
 
@@ -2382,11 +2412,24 @@ impl eframe::App for App {
         };
 
         // Hand the band to the compositor: once the window has mapped (KWin
-        // cannot see it before that, hence the early retries), and thereafter
+        // cannot see it before that, hence the startup retries), and thereafter
         // only when the band or the notch's position actually changes.
         if rail {
-            if self.restore_sent < 30 {
-                self.restore_sent += 1;
+            // `self_placed` is never persisted, so seeing it set means KWin
+            // found this window and moved it.
+            if dock_now.self_placed && !self.placement_confirmed {
+                self.placement_confirmed = true;
+                // The startup script only sets the position. Ask once more now
+                // that the window is there to be found, for the height.
+                self.placed = None;
+                dock::finish_start();
+            }
+            if self.hidden_until_placed {
+                if self.placement_confirmed || self.started.elapsed() >= REVEAL_TIMEOUT {
+                    self.hidden_until_placed = false;
+                } else {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                }
             }
             // Re-place on a move as well as on a band change: a drag to the
             // other side, or to another monitor, changes everything the
@@ -2409,7 +2452,6 @@ impl eframe::App for App {
             } else {
                 (-1, -1, -1)
             };
-            let settling = self.restore_sent < 30 && self.restore_sent.is_multiple_of(6);
             // Screenshot runs must not touch the compositor: the script picks
             // the first limitcue window it finds, which would be whatever
             // instance the user already has open.
@@ -2418,9 +2460,28 @@ impl eframe::App for App {
             // (headroom absorbs the move) but the card under the pointer would
             // not, and losing the hover mid-read is worse than a stale band.
             let busy = self.rail_open.is_some() || self.rail_card_f > 0.0;
-            if !capturing && !busy && (settling || self.placed != Some(want)) {
+            // The first request goes out before the window is mapped, so it
+            // finds nothing to move. Retry on a clock, not a frame count: an
+            // idle notch paints no frames, and counting them left it in the
+            // middle of the screen until the pointer happened to cross it.
+            let unplaced =
+                !capturing && !self.placement_confirmed && self.place_retries < PLACE_RETRIES;
+            let retry = unplaced && self.place_asked_at.elapsed() >= PLACE_RETRY;
+            if !capturing && !busy && (retry || self.placed != Some(want)) {
+                if retry {
+                    self.place_retries += 1;
+                }
                 self.placed = Some(want);
-                dock::request_geometry(want.0, want.1, want.2);
+                self.place_asked_at = Instant::now();
+                // Until the user moves it, the dock state is where the notch
+                // belongs. The window's own position is not: it starts wherever
+                // KWin opened it, and lags behind a placement just asked for.
+                let home = (!self.dragged && dock_now.reports == 0)
+                    .then(|| dock_now.home(RAIL_STRIP_W as i32));
+                dock::request_geometry(want.0, want.1, want.2, home);
+            }
+            if unplaced {
+                ctx.request_repaint_after(PLACE_RETRY);
             }
         }
 
@@ -2465,7 +2526,9 @@ impl eframe::App for App {
         let frame = egui::Frame::NONE;
 
         egui::CentralPanel::default().frame(frame).show(ui, |ui| {
-            self.render_rail(ui, ctx, &snaps, rail_h, rail_row_h)
+            if !self.hidden_until_placed {
+                self.render_rail(ui, ctx, &snaps, rail_h, rail_row_h);
+            }
         });
     }
 }
@@ -3130,6 +3193,12 @@ fn main() -> eframe::Result<()> {
             Some(egui::pos2(x.parse().ok()?, y.parse().ok()?))
         })
         .unwrap_or_else(|| egui::pos2(0.0, 120.0));
+    // Last thing before the window: have KWin put it on its saved spot as it
+    // opens. Screenshot runs leave the compositor alone.
+    let start_prepared = std::env::var_os("LIMITCUE_UI_SHOT").is_none() && {
+        let saved = *dock.lock().unwrap();
+        dock::prepare_start(&saved, RAIL_STRIP_W as i32)
+    };
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_decorations(false)
@@ -3147,7 +3216,14 @@ fn main() -> eframe::Result<()> {
             theme::install_fonts(&cc.egui_ctx);
             theme::apply_style(&cc.egui_ctx, &pal);
             let logos = load_logos(&cc.egui_ctx);
-            Ok(Box::new(App::new(cfg, pal, logos, dock, usage)))
+            Ok(Box::new(App::new(
+                cfg,
+                pal,
+                logos,
+                dock,
+                usage,
+                start_prepared,
+            )))
         }),
     )
 }
