@@ -141,6 +141,17 @@ impl DockState {
         })
     }
 
+    /// The saved spot as `[edge, output x, output y]`, for putting a freshly
+    /// mapped window back where it was. An edge of 0 means nothing is saved.
+    pub fn home(&self, window_w: i32) -> [i32; 3] {
+        let edge = match self.side(window_w).unwrap_or(self.edge) {
+            Edge::Left => 3,
+            Edge::Right => 4,
+            _ => 0,
+        };
+        [edge, self.out_x, self.out_y]
+    }
+
     /// The vertical span of the output, for clamping the notch's band. Falls
     /// back to a screen starting at zero when nothing has been reported.
     pub fn output_span(&self, fallback_h: f32) -> (f32, f32) {
@@ -377,6 +388,10 @@ mod version_tests {
 /// the script, which snaps to whichever side the window's midpoint is nearer
 /// and reports the settled edge back over D-Bus so the app persists it.
 ///
+/// `home` overrides that choice with the saved side and output, for as long as
+/// the user has not dragged the notch: KWin maps the window wherever it likes,
+/// so its midpoint says nothing about where it was docked.
+///
 /// This is how the notch gets *headroom*. The window's top edge is pinned once
 /// mapped — winit cannot position a Wayland window, and the persistent dock
 /// script only re-clamps `x` for a side dock — so a hover card can never be
@@ -387,7 +402,8 @@ mod version_tests {
 ///
 /// Best-effort: on a compositor without the script, nothing moves and the card
 /// falls back to the space below the notch.
-pub fn request_geometry(y: i32, height: i32, width: i32) {
+pub fn request_geometry(y: i32, height: i32, width: i32, home: Option<[i32; 3]>) {
+    let [home_edge, home_x, home_y] = home.unwrap_or_default();
     let dir = cache_dir();
     if std::fs::create_dir_all(&dir).is_err() {
         return;
@@ -408,6 +424,11 @@ const PID = {pid};
 const WANT_Y = {y};
 const WANT_H = {height};
 const WANT_W = {width};
+// The saved side (0 = decide from the midpoint) and the origin of the output
+// it was on.
+const HOME_EDGE = {home_edge};
+const HOME_X = {home_x};
+const HOME_Y = {home_y};
 let target = null;
 for (const w of workspace.windowList()) {{
     if (w.pid === PID) {{ target = w; break; }}
@@ -421,9 +442,16 @@ if (target) {{
     let w = target;
     w.keepAbove = true;
     let a = w.output ? w.output.geometry : workspace.virtualScreenGeometry;
+    if (HOME_EDGE) {{
+        // An output that has since been unplugged matches nothing, and the
+        // window keeps its side on whichever one it opened on.
+        for (const s of workspace.screens) {{
+            if (s.geometry.x === HOME_X && s.geometry.y === HOME_Y) {{ a = s.geometry; break; }}
+        }}
+    }}
     let g = w.frameGeometry;
     let mid = g.x + g.width / 2;
-    let edge = (mid < a.x + a.width / 2) ? 3 : 4;
+    let edge = HOME_EDGE || ((mid < a.x + a.width / 2) ? 3 : 4);
     // Take the app's width rather than the one the window happens to have
     // right now. The app resizes itself and asks to be placed in the same
     // frame, and this script runs asynchronously -- so reading the live width
@@ -446,28 +474,106 @@ if (target) {{
 "#,
         pid = std::process::id(),
     );
-    if std::fs::write(&path, js).is_err() {
-        return;
-    }
-    let ok = (|| -> Result<(), Box<dyn std::error::Error>> {
-        let conn = zbus::blocking::Connection::session()?;
-        let scripting: zbus::blocking::Proxy<'_> = zbus::blocking::Proxy::new(
-            &conn,
-            "org.kde.KWin",
-            "/Scripting",
-            "org.kde.kwin.Scripting",
-        )?;
-        // unload stale copy under the same plugin name, then load + start
-        scripting.call::<_, _, bool>("unloadScript", &("limitcue-restore"))?;
-        scripting.call::<_, _, i32>(
-            "loadScript",
-            &(path.to_string_lossy().to_string(), "limitcue-restore"),
-        )?;
-        scripting.call::<_, _, ()>("start", &())?;
-        Ok(())
-    })();
-    if let Err(e) = ok {
+    if let Err(e) = load_script(&path, &js, "limitcue-restore") {
         eprintln!("limitcue: window placement not applied ({e})");
+    }
+}
+
+/// Write a generated script and run it in KWin under `name`, replacing any
+/// earlier one of that name.
+fn load_script(
+    path: &std::path::Path,
+    js: &str,
+    name: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    std::fs::write(path, js)?;
+    let conn = zbus::blocking::Connection::session()?;
+    let scripting = scripting_proxy(&conn)?;
+    scripting.call::<_, _, bool>("unloadScript", &(name))?;
+    let id =
+        scripting.call::<_, _, i32>("loadScript", &(path.to_string_lossy().to_string(), name))?;
+    if id < 0 {
+        return Err("KWin refused the script".into());
+    }
+    scripting.call::<_, _, ()>("start", &())?;
+    Ok(())
+}
+
+fn scripting_proxy(
+    conn: &zbus::blocking::Connection,
+) -> zbus::Result<zbus::blocking::Proxy<'static>> {
+    zbus::blocking::Proxy::new(conn, "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting")
+}
+
+/// KWin plugin name of the startup script. Not `limitcue-restore`: the first
+/// `request_geometry` goes out before the window maps, and replacing this
+/// script then would remove it just before it was needed.
+const START_SCRIPT: &str = "limitcue-start";
+
+/// The script that puts our window on its saved spot the moment KWin adds it.
+fn start_script(st: &DockState, window_w: i32, pid: u32) -> String {
+    let [home_edge, home_x, home_y] = st.home(window_w);
+    let y = st.y;
+    format!(
+        r#"// generated by limitcue: open the notch window on its saved spot
+//
+// Loaded before the window exists. KWin runs the handler as it adds the
+// window, so the notch never shows where KWin would have opened it.
+const PID = {pid};
+const WANT_Y = {y};
+const HOME_EDGE = {home_edge};
+const HOME_X = {home_x};
+const HOME_Y = {home_y};
+let done = false;
+function place(w) {{
+    if (done || w.pid !== PID) return;
+    done = true;
+    w.keepAbove = true;
+    let a = w.output ? w.output.geometry : workspace.virtualScreenGeometry;
+    let found = false;
+    if (HOME_EDGE) {{
+        for (const s of workspace.screens) {{
+            if (s.geometry.x === HOME_X && s.geometry.y === HOME_Y) {{ a = s.geometry; found = true; break; }}
+        }}
+    }}
+    let g = w.frameGeometry;
+    let edge = HOME_EDGE || ((g.x + g.width / 2 < a.x + a.width / 2) ? 3 : 4);
+    let nx = (edge === 3) ? a.x : a.x + a.width - g.width;
+    // On its own output the saved y already fits, and the window is not at its
+    // final height yet, so clamping by that height could only move it wrongly.
+    let ny = found ? WANT_Y : Math.min(Math.max(WANT_Y, a.y), a.y + a.height - g.height);
+    // Position only: the app is about to set its own size.
+    w.frameGeometry = {{ x: nx, y: ny, width: g.width, height: g.height }};
+    callDBus("io.limitcue", "/io/limitcue/dock", "io.limitcue.Dock",
+             "StoreGeometry", Math.round(nx), Math.round(ny), edge, PID,
+             Math.round(a.x), Math.round(a.y), Math.round(a.width), Math.round(a.height));
+    print("LC-START pid=" + PID + " edge=" + edge + " " + nx + "," + ny);
+}}
+workspace.windowAdded.connect(place);
+// In case the window beat the script here.
+for (const w of workspace.windowList()) {{ place(w); }}
+"#
+    )
+}
+
+/// Arrange for the window to open on its saved spot. Call before creating it.
+///
+/// False means there is no KWin to do it, so there is nothing to wait for.
+pub fn prepare_start(st: &DockState, window_w: i32) -> bool {
+    let dir = cache_dir();
+    if std::fs::create_dir_all(&dir).is_err() {
+        return false;
+    }
+    let js = start_script(st, window_w, std::process::id());
+    load_script(&dir.join("start.js"), &js, START_SCRIPT).is_ok()
+}
+
+/// Drop the startup script once it has done its job.
+pub fn finish_start() {
+    if let Ok(conn) = zbus::blocking::Connection::session() {
+        if let Ok(scripting) = scripting_proxy(&conn) {
+            let _ = scripting.call::<_, _, bool>("unloadScript", &(START_SCRIPT));
+        }
     }
 }
 
@@ -555,6 +661,32 @@ mod tests {
         };
         assert_eq!(st.side(48), Some(Edge::Left));
         assert_eq!(st.output_span(900.0), (0.0, 1280.0));
+    }
+
+    #[test]
+    fn home_is_the_saved_side_and_output() {
+        assert_eq!(on(0, 0, 1920).home(48), [3, 0, 0]);
+        assert_eq!(on(1872, 0, 1920).home(48), [4, 0, 0]);
+        assert_eq!(on(1920, 1920, 2560).home(48), [3, 1920, 0]);
+        // Nothing saved yet: leave the side to the compositor script.
+        assert_eq!(DockState::default().home(48)[0], 0);
+    }
+
+    #[test]
+    fn the_start_script_carries_the_saved_spot() {
+        let st = DockState {
+            y: 366,
+            ..on(1920, 1920, 2560)
+        };
+        let js = start_script(&st, 48, 42);
+        for line in [
+            "const PID = 42;",
+            "const WANT_Y = 366;",
+            "const HOME_EDGE = 3;",
+            "const HOME_X = 1920;",
+        ] {
+            assert!(js.contains(line), "missing {line}");
+        }
     }
 
     #[test]
